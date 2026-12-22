@@ -2,7 +2,8 @@
 import numpy as np, manifold3d as m3, trimesh, os, zipfile
 from PIL import Image, ImageFilter
 from scipy.ndimage import gaussian_filter, map_coordinates
-O='bodies'; os.makedirs(O,exist_ok=True); os.makedirs('stl',exist_ok=True)
+from scipy.spatial import cKDTree
+os.makedirs('stl',exist_ok=True)
 D_SUN,D_EARTH,D_MOON=66,46,13; D_ROD,D_ES,D_MR=6,3,2
 def img(f,s=None):
     a=np.asarray(Image.open('tex/'+f).convert('RGB'),float)/255; return a
@@ -14,8 +15,16 @@ def sampler(H):  # H: 2D Feld equirect (Zeile 0 = Nordpol, Spalte 0 = -180°)
         return map_coordinates(np.pad(H,((0,0),(0,1)),mode='wrap'),[y,x],order=1)
     return f
 # Reliefkarten (0..1)
-E_=img('earth.jpg'); land=((E_[...,0]+E_[...,1])/2 > E_[...,2]*0.9).astype(float)
-land=gaussian_filter(land,1.5); land=np.clip((land-0.3)/0.4,0,1)
+E_=img('earth.jpg')
+# Landmaske aus der Farbe: Land ist nicht blau ((R+G)/2 > 0,9*B).
+# Die 8K-Karte (8192x4096) zeigt in der Arktis helles Meereis mit leichtem Blaustich.
+# Helle Flaechen mit Blaustich (Blau - (R+G)/2 > 0,02, Helligkeit > 0,6) gelten darum als Meer,
+# sonst wuerde das Meereis als Kontinent erhaben gedruckt. Eis auf Land (Groenland, Antarktis) ist farbneutral und bleibt Land.
+land=((E_[...,0]+E_[...,1])/2 > E_[...,2]*0.9)
+hell=E_.mean(2); blaustich=E_[...,2]-(E_[...,0]+E_[...,1])/2
+land=(land & ~((hell>0.6)&(blaustich>0.02))).astype(float)
+# Glaettung in Bildpunkten, an die Kartenbreite angepasst (1,5 px bei 2048 px Breite)
+land=gaussian_filter(land,1.5*E_.shape[1]/2048); land=np.clip((land-0.3)/0.4,0,1)
 S_=gray(img('sun.jpg')); sunr=S_-gaussian_filter(S_,12); sunr=(sunr-sunr.min())/(np.ptp(sunr))
 Mo=gray(img('moon.jpg')); moonr=gaussian_filter(Mo,1.2); moonr=(moonr-moonr.min())/np.ptp(moonr)
 R={'erde':sampler(land),'sonne':sampler(sunr),'mond':sampler(moonr)}
@@ -38,8 +47,42 @@ def sphere(d,relief,amp,n=360,base=0.0):
     if t.volume<0: t.invert()
     return m3.Manifold(m3.Mesh(vert_properties=np.asarray(t.vertices,np.float32),tri_verts=np.asarray(t.faces,np.uint32)))
 def cyl(d,h,z0=0,fn=48): return m3.Manifold.cylinder(h,d/2,d/2,fn).translate([0,0,z0])
+# ---------- Bereinigung ----------
+# manifold3d liefert gelegentlich fast deckungsgleiche Punkte (Abstand < 1e-4 mm), z. B. an
+# Bohrungsraendern und an den Kuestenlinien der Landschale. Beim Speichern (STL: float32,
+# OBJ/3MF: 4 Nachkommastellen) fallen diese Punkte zusammen; es entstehen Dreiecke mit
+# doppeltem Eckpunkt (Flaeche 0) und Kanten, an denen mehr als zwei Flaechen haengen.
+# Darum: solche Punkte verschmelzen (Toleranz 1e-4 mm, weit unter jedem echten Punktabstand)
+# und entartete Dreiecke entfernen.
+WELD_TOL = 1e-4
+def _weld_labels(V, tol):
+    n = len(V); parent = np.arange(n)
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]; a = parent[a]
+        return a
+    for a, b in cKDTree(V).query_pairs(tol):
+        ra, rb = find(a), find(b)
+        if ra != rb: parent[max(ra, rb)] = min(ra, rb)
+    lab = np.array([find(i) for i in range(n)])
+    return np.unique(lab, return_inverse=True)[1].ravel()
+def clean(V, F, tol=WELD_TOL):
+    V = np.asarray(V, np.float64); F = np.asarray(F, np.int64)
+    lab = _weld_labels(V, tol)
+    first = np.full(lab.max()+1, -1, np.int64)
+    for i in range(len(V)-1, -1, -1): first[lab[i]] = i      # erster Punkt je Gruppe bleibt
+    P = V[first]; G = lab[F]
+    for _ in range(10):
+        ok = np.array([len(set(f)) == 3 for f in G], bool)
+        if ok.all():
+            ok = trimesh.Trimesh(P, G, process=False).area_faces > 1e-10
+            if ok.all(): break
+        G = G[ok]
+    used = np.unique(G); remap = -np.ones(len(P), np.int64); remap[used] = np.arange(len(used))
+    return trimesh.Trimesh(P[used], remap[G], process=False)
+
 def tomesh(M):
-    g=M.to_mesh(); t=trimesh.Trimesh(g.vert_properties[:,:3],g.tri_verts); t.merge_vertices(); return t
+    g=M.to_mesh(); return clean(g.vert_properties[:,:3], g.tri_verts)
 def save(M,name):
     t=tomesh(M); t.export(f'stl/{name}.stl'); print(name,t.is_watertight,np.round(t.extents,1))
 BIG=200

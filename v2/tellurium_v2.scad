@@ -1,7 +1,7 @@
 // =====================================================================
 //  Tellurium (Sonne-Erde-Mond) mit echtem Zahnradgetriebe
 //  Parametrisch, OpenSCAD >= 2021 + BOSL2 (https://github.com/BelfrySCAD/BOSL2)
-//  Alle Maße in mm. Modul m = 1, Eingriffswinkel 20°.
+//  Alle Maße in mm. Modul m = 1,25, Eingriffswinkel 20°.
 //
 //  part = "assembly" | "exploded" | "gears" | <Teilname> (siehe ganz unten)
 // =====================================================================
